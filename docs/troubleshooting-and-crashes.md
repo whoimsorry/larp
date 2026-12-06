@@ -125,8 +125,13 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F10`.)*
 - **Windows Defender Flagging `larp.exe` / `larp.zip`:**
   - False positive: `larp.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p larp` yourself.
-- **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
-  - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by Larp's GPU layer.
+- **GTX 16-Series (Turing without RT cores: GTX 1660 / 1660 SUPER / 1660 Ti / 1650 SUPER):**
+  - These cards have Shader Model 6.6 and mesh shaders, but the driver reports **DXR tier 1.0**, without the inline ray queries (tier 1.1) the title's ray-traced shadows, occlusion and reflections are translated to. Older builds refused those shaders (`host pipeline: refused error=... (0x80070057)`) and dropped their dispatches, which left the lighting buffers unwritten: **black / crushed characters a second after loading (#570, #1195), white blown-out sunlit roads (#300), black terrain (#1665)**.
+  - **Now:** larp reads the tier at start (`host device: no inline ray queries (DXR tier 1.1)` in `play.log`) and translates every ray-query site as a ray that hits nothing; replacements that trace use their `bin\shader-replace\no-ray-query\` builds. The game then renders as with RT shadows off (no RT shadows/occlusion, the rest lit normally). The shader cache is keyed on this, so it rebuilds once.
+  - **Settings for 6 GB:** use `3-Play-SeriesS-KBM-GTX16-6GB.bat` (or `series-s.cmd` with `stream_budget = 1800`), `nv-profile --mb 1024`, `F10` → FSR Performance/Balanced, Frame Gen 2x, Texture detail -1/-2, in-game RT options **Off/Low**. Expect roughly 20–30 FPS at 720p–1080p output.
+  - To see the same picture on an RTX card (for comparisons in bug reports), set `LARP_NO_RAY_QUERY=1`.
+- **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without Mesh Shaders:**
+  - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, mesh shaders, tiled resources). Pascal and older cards (no mesh shaders) are not supported by Larp's GPU layer.
 - **Linux / Proton (`vkd3d-proton`):**
   - Use the **Linux/Proton release zip** and the `linux/` scripts inside it (see `README-LINUX.txt` in the zip) — do not use `configure.cmd`/`series-x.cmd` on Linux (Windows PowerShell wrappers). Scripts are pure LF.
   - Black world/models but UI fine on Linux = Wine's stub `d3dcompiler_47.dll`: run `linux/setup.sh` (installs Microsoft's real one) or `winetricks -q d3dcompiler_47`.

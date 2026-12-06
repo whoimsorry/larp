@@ -16,6 +16,12 @@
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads.
 //!
+//! A replacement that traces (a `.views` beside it) is also compiled with
+//! every ray query a miss into `no-ray-query/`, for cards without inline
+//! ray queries (`shaders/replace/README.md`, "Cards without inline ray
+//! queries"); its sources are made in `target/no-ray-query-src/`, and a
+//! failure there is a warning only.
+//!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault
 //! go with a replacement) is put back by the next build. A build that
@@ -153,7 +159,11 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    // (input, output, profile, heap size, optimisation, whether a failure fails the build)
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let no_rq = out.join(NO_RAY_QUERY);
+    // (their sources, made from the folder's, beside the output: not part of what is packaged)
+    let no_rq_sources = no_ray_query_sources(&sources, &files, &repo.join("target").join("no-ray-query-src"));
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -196,7 +206,23 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.clone(), to, profile, heap_size, opt_flag, true));
+        }
+        // A replacement that traces (a `.views` beside it) is also built with every ray
+        // query a miss, for cards without inline ray queries (GTX 16-series: DXR tier 1.0).
+        // Its failure is a warning: the layer then uses the replacement as before.
+        if let Some(input) = no_rq_sources.iter().find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name)) {
+            let variants = [(no_rq.clone(), uses_layout.then_some(1_000_000))]
+                .into_iter()
+                .chain(uses_layout.then(|| (no_rq.join("heap-2097152"), Some(2_097_152))));
+            for (dir, heap_size) in variants {
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let to = dir.join(format!("{name}.dxil"));
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                jobs.push((input.clone(), to, profile, heap_size, "-O3", false));
+            }
         }
     }
     if !jobs.is_empty() {
@@ -206,10 +232,14 @@ fn replacements() {
         const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
         let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
             .into_iter()
-            .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-        for (from, to, profile, heap_size, opt_flag) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag) {
-                failed.push(e);
+            .partition(|(from, ..)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+        for (from, to, profile, heap_size, opt_flag, fatal) in serial_jobs {
+            if let Err(e) = compile(&compiler, &from, &to, profile, heap_size, opt_flag) {
+                if fatal {
+                    failed.push(e);
+                } else {
+                    optional_failed(&e);
+                }
             }
         }
         if !parallel_jobs_list.is_empty() {
@@ -221,11 +251,16 @@ fn replacements() {
                     scope.spawn(|| {
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(from, ref to, profile, heap_size, opt_flag)) = parallel_jobs_list.get(index) else {
+                            let Some((from, to, profile, heap_size, opt_flag, fatal)) = parallel_jobs_list.get(index)
+                            else {
                                 break;
                             };
-                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
-                                compile_failed.lock().unwrap().push((index, e));
+                            if let Err(e) = compile(&compiler, from, to, profile, *heap_size, opt_flag) {
+                                if *fatal {
+                                    compile_failed.lock().unwrap().push((index, e));
+                                } else {
+                                    optional_failed(&e);
+                                }
                             }
                         }
                     });
@@ -237,4 +272,126 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// The folder, under the replacements' output, of their builds without ray queries
+/// (`crates/larp-gpu/src/shader_replace.rs` `NO_RAY_QUERY`).
+const NO_RAY_QUERY: &str = "no-ray-query";
+
+/// A build without ray queries that did not compile: said, and the build goes on (the layer
+/// uses the replacement itself then).
+fn optional_failed(e: &str) {
+    for line in format!("replacement shader without ray queries not built (the replacement is used as it is): {e}").lines() {
+        println!("cargo:warning={line}");
+    }
+}
+
+/// What a query is on a card without inline ray queries, put before each source in
+/// `no-ray-query/src/`: every ray misses. A structure view is a raw buffer that nothing reads
+/// (the compiler drops it and its binding).
+const NO_RAY_QUERY_PRELUDE: &str = r#"// Written by apps/larp/build.rs: the replacement below with every ray query a miss, for
+// cards without inline ray queries (DXR tier 1.1). `RayQuery<...>` was replaced by
+// LarpMissQuery and RaytracingAccelerationStructure by ByteAddressBuffer in the text.
+#ifndef LARP_NO_RAY_QUERY
+#define LARP_NO_RAY_QUERY 1
+struct LarpMissQuery
+{
+    uint unused;
+    void TraceRayInline(ByteAddressBuffer s, uint flags, uint mask, RayDesc ray) {}
+    bool Proceed() { return false; }
+    void Abort() {}
+    void CommitNonOpaqueTriangleHit() {}
+    void CommitProceduralPrimitiveHit(float t) {}
+    uint RayFlags() { return 0; }
+    float RayTMin() { return 0; }
+    float3 WorldRayOrigin() { return 0; }
+    float3 WorldRayDirection() { return 0; }
+    // (CANDIDATE_NON_OPAQUE_TRIANGLE; never asked: Proceed() is false)
+    uint CandidateType() { return 0; }
+    bool CandidateProceduralPrimitiveNonOpaque() { return false; }
+    float CandidateTriangleRayT() { return 0; }
+    uint CandidateInstanceIndex() { return 0; }
+    uint CandidateInstanceID() { return 0; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0; }
+    uint CandidateGeometryIndex() { return 0; }
+    uint CandidatePrimitiveIndex() { return 0; }
+    bool CandidateTriangleFrontFace() { return false; }
+    float2 CandidateTriangleBarycentrics() { return 0; }
+    float3 CandidateObjectRayOrigin() { return 0; }
+    float3 CandidateObjectRayDirection() { return 0; }
+    float3x4 CandidateObjectToWorld3x4() { return (float3x4)0; }
+    float4x3 CandidateObjectToWorld4x3() { return (float4x3)0; }
+    float3x4 CandidateWorldToObject3x4() { return (float3x4)0; }
+    float4x3 CandidateWorldToObject4x3() { return (float4x3)0; }
+    // (COMMITTED_NOTHING)
+    uint CommittedStatus() { return 0; }
+    float CommittedRayT() { return 0; }
+    uint CommittedInstanceIndex() { return 0; }
+    uint CommittedInstanceID() { return 0; }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0; }
+    uint CommittedGeometryIndex() { return 0; }
+    uint CommittedPrimitiveIndex() { return 0; }
+    bool CommittedTriangleFrontFace() { return false; }
+    float2 CommittedTriangleBarycentrics() { return 0; }
+    float3 CommittedObjectRayOrigin() { return 0; }
+    float3 CommittedObjectRayDirection() { return 0; }
+    float3x4 CommittedObjectToWorld3x4() { return (float3x4)0; }
+    float4x3 CommittedObjectToWorld4x3() { return (float4x3)0; }
+    float3x4 CommittedWorldToObject3x4() { return (float3x4)0; }
+    float4x3 CommittedWorldToObject4x3() { return (float4x3)0; }
+};
+#endif
+"#;
+
+/// `text` with every `RayQuery<...>` the miss query and every structure type a raw buffer.
+fn without_ray_queries(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("RayQuery") {
+        let word_start = at == 0 || !rest[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let after = &rest[at + "RayQuery".len()..];
+        let args = after.trim_start();
+        if word_start
+            && args.starts_with('<')
+            && let Some(close) = args.find('>')
+        {
+            out.push_str(&rest[..at]);
+            out.push_str("LarpMissQuery");
+            rest = &args[close + 1..];
+        } else {
+            out.push_str(&rest[..at + "RayQuery".len()]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out.replace("RaytracingAccelerationStructure", "ByteAddressBuffer")
+}
+
+/// Writes the sources of the replacements that trace (a `.views` beside them), and every
+/// include of the folder, without ray queries into `to` (a file only when its text
+/// changed, so the builds' times stay); the sources written, `<name>.hlsl`.
+fn no_ray_query_sources(sources: &Path, files: &[PathBuf], to: &Path) -> Vec<PathBuf> {
+    let traces = |path: &Path| path.with_extension("views").is_file();
+    let mut written = Vec::new();
+    std::fs::create_dir_all(to).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+    for path in files {
+        let ext = path.extension().and_then(|e| e.to_str());
+        let source = ext == Some("hlsl") && traces(path);
+        if !(source || ext == Some("hlsli")) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let mut new = without_ray_queries(&text);
+        if source {
+            new = format!("{NO_RAY_QUERY_PRELUDE}#line 1 \"{}\"\n{new}", path.display().to_string().replace('\\', "/"));
+        }
+        let dest = to.join(path.strip_prefix(sources).unwrap_or(path));
+        if std::fs::read_to_string(&dest).ok().as_deref() != Some(new.as_str()) {
+            std::fs::write(&dest, &new).unwrap_or_else(|e| panic!("{}: {e}", dest.display()));
+        }
+        if source {
+            written.push(dest);
+        }
+    }
+    written
 }

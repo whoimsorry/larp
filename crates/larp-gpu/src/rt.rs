@@ -220,6 +220,15 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// `LARP_NO_RAY_QUERY=1` (or `true`/`on`/`yes`): run as a card without inline ray queries
+/// does, on any card (`crate::host`): every traced ray misses and nothing is built. To
+/// compare a GTX 16-series picture on a card with ray tracing, or to step around a ray
+/// tracing fault.
+pub(crate) fn no_ray_query_switch() -> bool {
+    std::env::var("LARP_NO_RAY_QUERY")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -237,6 +246,11 @@ fn make_ready() -> Option<Ready> {
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+        return None;
+    }
+    if !larp_shader::emit::sites::host_ray_queries() {
+        // (LARP_NO_RAY_QUERY: the programs trace nothing, so nothing is built for them)
+        tracing::warn!("host ray tracing: off by LARP_NO_RAY_QUERY");
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;

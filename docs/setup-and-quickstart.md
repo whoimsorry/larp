@@ -74,6 +74,7 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 | **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
 | **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` (8 GB cards: auto ≈2500 if unset) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance, Texture Detail -2, close browsers/overlays |
+| **6 GB GTX 16-series** (GTX 1660 / 1660 SUPER / 1660 Ti — no RT cores, no DLSS) | **`3-Play-SeriesS-KBM-GTX16-6GB.bat`** (or `series-s.cmd`) | `stream_budget = 1800`, `nv-profile --mb 1024` | FSR Performance/Balanced, Frame Gen 2x (FSR), Texture Detail -1/-2, RT options Off. Ray-traced effects run as misses automatically ([details](troubleshooting-and-crashes.md)) |
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**

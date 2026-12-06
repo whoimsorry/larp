@@ -70,6 +70,26 @@ pub fn counted() -> bool {
     cfg!(feature = "diagnostics")
 }
 
+/// Whether the host runs inline ray queries (DXR tier 1.1); true until the host says
+/// otherwise ([`set_host_ray_queries`]).
+static HOST_RAY_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Says whether the host device runs inline ray queries (`RaytracingTier` 1.1 or above).
+/// Without them (a GTX 16-series card reports tier 1.0; older cards 0) a substituted walk
+/// is lowered as a query that always misses (`rayquery.rs`): no `RayQuery` operation and no
+/// structure view in the translation, so the program's pipeline is made and dispatched, and
+/// the code after the walk sees what it sees on the console when the ray hits nothing (no
+/// occlusion, no shadow). Set before the first translation: the shader cache keys on it
+/// (`larp-gpu` `shader_cache`).
+pub fn set_host_ray_queries(on: bool) {
+    HOST_RAY_QUERIES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_ray_queries`].
+pub fn host_ray_queries() -> bool {
+    HOST_RAY_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// D3D12 ray flags.
 const FORCE_OPAQUE: u32 = 0x1;
 const FORCE_NON_OPAQUE: u32 = 0x2;

@@ -65,6 +65,9 @@ impl<'a> Lower<'a> {
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
+        if !sites::host_ray_queries() && s.kind != Kind::Init {
+            return self.synthetic_miss(inst, b, i, s, site);
+        }
         match s.kind {
             Kind::Init => {
                 let zero = self.s.m.i32(0);
@@ -87,6 +90,67 @@ impl<'a> Lower<'a> {
             Kind::Candidate => self.ray_candidate(inst, b, i, s, site),
             Kind::Commit => self.ray_commit(inst, b, i, s, site),
             Kind::Committed => self.ray_committed(inst, b, i, s, site),
+        }
+    }
+
+    /// A synthetic instruction of [`sites`] where the host has no inline ray queries
+    /// ([`sites::host_ray_queries`]): every query misses. No query is allocated and no
+    /// structure is bound (the translation declares no structure view), so nothing of the
+    /// program needs DXR tier 1.1:
+    /// - Query and Committed (X'): the outputs as a miss gives them (hit 0, the entry's value
+    ///   where the committed hit would give one), the committed fields 0;
+    /// - Trace (E) and Commit (J): nothing;
+    /// - Proceed (P): the flag 0 in every lane, so the candidate body never runs;
+    /// - Candidate (P'): 0 in the candidate registers and fields (never read: the body does
+    ///   not run).
+    fn synthetic_miss(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        let zero = self.s.m.i32(0);
+        match s.kind {
+            Kind::Init | Kind::Trace | Kind::Commit => Ok(()),
+            Kind::Proceed => {
+                self.write_placed(inst, s.proceed(), zero, None);
+                Ok(())
+            }
+            Kind::Query => {
+                let guard = self.guard(b, i)?;
+                let fls = self.s.m.bool(false);
+                let t = site.needs_t().then(|| self.s.m.f32(0));
+                for &(reg, meaning) in site.outputs {
+                    let v = self.output(inst, reg, meaning, fls, t)?;
+                    self.write_placed(inst, Reg::V(reg), v, guard);
+                }
+                Ok(())
+            }
+            Kind::Candidate => {
+                let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
+                let guard = self.guard(b, i)?;
+                let regs: Vec<Reg> =
+                    body.candidates.iter().map(|&(reg, _)| Reg::V(reg)).chain(s.candidate_fields()).collect();
+                for reg in regs {
+                    self.write_placed(inst, reg, zero, guard);
+                }
+                Ok(())
+            }
+            Kind::Committed => {
+                let guard = self.guard(b, i)?;
+                let mut writes = Vec::new();
+                for &(reg, meaning) in site.outputs {
+                    let v = match meaning {
+                        Meaning::Hit | Meaning::Instance | Meaning::Zero => zero,
+                        Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
+                            let v = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                            self.i32_of(v)?
+                        }
+                        Meaning::T => return Err("an output the committed hit cannot give"),
+                    };
+                    writes.push((Reg::V(reg), v));
+                }
+                writes.extend(s.committed_fields().into_iter().map(|reg| (reg, zero)));
+                for (reg, v) in writes {
+                    self.write_placed(inst, reg, v, guard);
+                }
+                Ok(())
+            }
         }
     }
 

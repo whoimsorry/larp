@@ -2033,6 +2033,31 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Whether the card runs inline ray queries (DXR tier 1.1): without them (GTX 16-series
+        // and other tier-1.0 or tier-0 cards) the translation lowers every substituted walk as
+        // a query that misses, so the programs that trace are made and dispatched rather than
+        // refused and dropped (`larp_shader::emit::sites::set_host_ray_queries`). Known before
+        // any translation: the shader cache keys on it.
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let rt_tier = if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
+            .is_ok()
+        {
+            o5.RaytracingTier.0
+        } else {
+            0
+        };
+        let forced_off = crate::rt::no_ray_query_switch();
+        let queries = rt_tier >= D3D12_RAYTRACING_TIER_1_1.0 && !forced_off;
+        larp_shader::emit::sites::set_host_ray_queries(queries);
+        if !queries {
+            tracing::warn!(
+                tier = format_args!("{}.{}", rt_tier / 10, rt_tier % 10),
+                forced = forced_off,
+                "host device: no inline ray queries (DXR tier 1.1); ray-traced shadows, occlusion and reflections \
+                 are translated as rays that hit nothing, and replacements that trace use their no-ray-query builds"
+            );
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

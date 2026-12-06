@@ -204,6 +204,18 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   its code), ends the query with `Abort()` there, and gives the code after it the count and the cap flag the
   walk leaves. Each file's header has its sites' caps and the console addresses of their compares.
 
+### Cards without inline ray queries
+
+A card below DXR tier 1.1 (GTX 16-series report 1.0) cannot make a pipeline with a `RayQuery`. For each
+replacement with a `.views` file the build also compiles a copy of its source (and of the folder's includes)
+in which `RayQuery<...>` is a query that never finds a hit and `RaytracingAccelerationStructure` is a raw buffer
+nothing reads (`apps/larp/build.rs`, `NO_RAY_QUERY_PRELUDE`), into `no-ray-query/` (and
+`no-ray-query/heap-2097152/`). On such a card the layer uses that build, with no structure views
+(`crates/larp-gpu/src/shader_replace.rs`), as the translator lowers its own query sites as misses
+(`crates/larp-shader/src/emit/rayquery.rs`). Write replacements so that a miss (`CommittedStatus()`
+`COMMITTED_NOTHING`, a candidate loop that never runs) is a valid outcome; a copy that does not compile is a
+build warning, not an error, and the card then refuses the replacement as before.
+
 ### The hit triangle's positions
 
 The host keeps, per host bottom level, a copy of its

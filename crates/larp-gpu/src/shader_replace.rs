@@ -151,6 +151,11 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// For a replacement that traces (structure views or `heap`): its build with every ray
+    /// query a miss (`no-ray-query/`), for a card without inline ray queries
+    /// ([`larp_shader::emit::sites::host_ray_queries`]). It binds no structure: its views
+    /// and `heap` are not its own.
+    no_rq: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -387,6 +392,47 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        if !file.views.is_empty() || file.heap {
+            let dir = dir.join(NO_RAY_QUERY);
+            if let Some(mut no_rq) = load_variant(&dir.join(&fname), file, "no-ray-query", refused) {
+                no_rq.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "no-ray-query wide", refused)
+                    .map(Box::new);
+                no_rq.views.clear();
+                no_rq.heap = false;
+                if let Some(wide) = no_rq.wide.as_deref_mut() {
+                    wide.views.clear();
+                    wide.heap = false;
+                }
+                file.no_rq = Some(Box::new(no_rq));
+            }
+        }
+    }
+}
+
+/// The folder of the replacements' builds without ray queries (`apps/larp` `build.rs`).
+const NO_RAY_QUERY: &str = "no-ray-query";
+
+/// The file to use in place of `base` on a card without inline ray queries: its
+/// [`File::no_rq`] build when `base` traces; `base` itself otherwise, and when it traces but
+/// has no such build (said once per program: its pipeline is then refused, as before).
+fn without_ray_queries<'a>(hash: &str, stage: &str, base: &'a File) -> &'a File {
+    if larp_shader::emit::sites::host_ray_queries() || (base.views.is_empty() && !base.heap) {
+        return base;
+    }
+    match base.no_rq.as_deref() {
+        Some(no_rq) => {
+            tracing::info!(hash, stage, "shader replacement: its build without ray queries (no DXR tier 1.1 here)");
+            no_rq
+        }
+        None => {
+            tracing::warn!(
+                hash,
+                stage,
+                "shader replacement traces rays and has no build without ray queries ({NO_RAY_QUERY}/): this card \
+                 cannot make its pipeline"
+            );
+            base
+        }
     }
 }
 
@@ -535,6 +581,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        no_rq: None,
     };
     Ok(((hash, stage), file))
 }
@@ -735,7 +782,7 @@ fn nvidia_shadow_policy(
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let base = entry(hash, stage)?;
+    let base = without_ray_queries(hash, stage, entry(hash, stage)?);
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
