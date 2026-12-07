@@ -64,11 +64,6 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -104,7 +99,6 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
             base: None,
         }
     }
@@ -125,7 +119,6 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -642,13 +635,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        match budgeted_wait(
-            p.lasting(),
-            p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
-            quad_variant_waits(),
-        ) {
+        match budgeted_wait(p.lasting(), p.base.is_some(), in_play_budget(), quad_variant_waits()) {
             BudgetedWait::SkipQuadVariant => {
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
                 // back to the already-compiled `base` pipeline while workers compile
@@ -656,13 +643,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // budget so normal pipelines keep the full budget.
             }
             BudgetedWait::Wait(budget) => {
+                // Not made in the budget: this draw is dropped, a worker goes
+                // on making it, and the next asks wait in the budget too.
+                // (They waited in full after one drop (#335), which held the
+                // next frame for the rest of the compile: the hitch the
+                // budget is there to end.)
                 wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
-                }
             }
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
@@ -695,7 +681,6 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -706,10 +691,21 @@ fn budgeted_wait(
         return BudgetedWait::SkipQuadVariant;
     }
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
-        _ => BudgetedWait::DefaultPath,
+        Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
+        Some(d) => BudgetedWait::Wait(d),
+        None => BudgetedWait::DefaultPath,
     }
+}
+
+/// The wait budget in play ([`pipeline_wait_budget`]), or `None` while the
+/// title is held at its menu or builds its render phases, where waiting in
+/// full costs no frame of play, and with no workers, where a pipeline is
+/// made where it is asked for ([`start`]) and nothing is left to wait for.
+fn in_play_budget() -> Option<Duration> {
+    if holding_input() || AT_PHASES.load(Ordering::Relaxed) {
+        return None;
+    }
+    pipeline_wait_budget().filter(|_| workers())
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -730,22 +726,47 @@ fn quad_variant_waits() -> bool {
     })
 }
 
+/// The per-frame wait for a pipeline a draw asks for in play when nothing
+/// sets `LARP_PIPELINE_WAIT_MS`. A pipeline whose blob is on disk is made
+/// again by a worker in a few milliseconds (the draws of a new area ask for
+/// tens of them at once, made side by side by the workers, not one after
+/// the other on the drawing thread); one compiled anew took 0.4 to 1.7 s in
+/// play (RTX 3060, three in five minutes of driving), every frame held
+/// for all of it. Past the budget the draw is dropped and the pipeline is
+/// drawn with once made: a frame or so without the object, not a freeze.
+const DEFAULT_WAIT_BUDGET_MS: u64 = 8;
+
+/// `LARP_PIPELINE_WAIT_MS`: unset (or not a number) is the default budget,
+/// `0`/`off`/`false`/`no` is no budget (every draw waits for its pipeline
+/// in full, as before), a number of ms sets it.
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
-    let ms = raw?.trim().parse::<u64>().ok()?;
-    (ms > 0).then(|| Duration::from_millis(ms))
+    let default = Some(Duration::from_millis(DEFAULT_WAIT_BUDGET_MS));
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return default;
+    };
+    if matches!(raw.to_ascii_lowercase().as_str(), "off" | "false" | "no") {
+        return None;
+    }
+    match raw.parse::<u64>() {
+        Ok(0) => None,
+        Ok(ms) => Some(Duration::from_millis(ms.min(1000))),
+        Err(_) => default,
+    }
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// Per-frame wait budget for non-lasting graphics pipelines in play
+/// (`LARP_PIPELINE_WAIT_MS`, [`parse_wait_budget`]).
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
-        if let Some(d) = budget {
-            tracing::info!(
+        match budget {
+            Some(d) => tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
-            );
+                "pipelines: in play a draw waits at most this per frame for a pipeline not made yet, a worker makes \
+                 it meanwhile (LARP_PIPELINE_WAIT_MS=0 waits in full)"
+            ),
+            None => tracing::info!("pipelines: in play every draw waits for its pipeline in full (LARP_PIPELINE_WAIT_MS=0)"),
         }
         budget
     })
@@ -2622,15 +2643,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_wait_budget_handles_opt_in_values() {
-        assert_eq!(parse_wait_budget(None), None);
-        assert_eq!(parse_wait_budget(Some("")), None);
+    fn parse_wait_budget_defaults_on_and_turns_off() {
+        let default = Some(Duration::from_millis(DEFAULT_WAIT_BUDGET_MS));
+        assert_eq!(parse_wait_budget(None), default);
+        assert_eq!(parse_wait_budget(Some("")), default);
+        assert_eq!(parse_wait_budget(Some("  ")), default);
+        assert_eq!(parse_wait_budget(Some("-5")), default);
+        assert_eq!(parse_wait_budget(Some("invalid")), default);
         assert_eq!(parse_wait_budget(Some("0")), None);
         assert_eq!(parse_wait_budget(Some(" 0 ")), None);
-        assert_eq!(parse_wait_budget(Some("-5")), None);
-        assert_eq!(parse_wait_budget(Some("invalid")), None);
+        assert_eq!(parse_wait_budget(Some("off")), None);
+        assert_eq!(parse_wait_budget(Some("OFF")), None);
+        assert_eq!(parse_wait_budget(Some("false")), None);
+        assert_eq!(parse_wait_budget(Some("no")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+        assert_eq!(parse_wait_budget(Some("99999")), Some(Duration::from_millis(1000)));
     }
 
     #[test]
@@ -2776,28 +2804,22 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_wait_in_it() {
         let b = Some(Duration::from_millis(8));
-        // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
+        // With LARP_QUAD_VARIANT_WAIT=1, no budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
-                }
+                assert_eq!(budgeted_wait(lasting, is_quad, None, true), BudgetedWait::DefaultPath);
             }
         }
         // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, b, true), BudgetedWait::DefaultPath);
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
-        assert_eq!(
-            budgeted_wait(false, false, false, b, true),
-            BudgetedWait::Wait(Duration::from_millis(8))
-        );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, true, b, true), BudgetedWait::SkipQuadVariant);
+        // Normal non-lasting pipelines wait in the budget every time they are
+        // asked for, not in full after one dropped draw.
+        assert_eq!(budgeted_wait(false, false, b, true), BudgetedWait::Wait(Duration::from_millis(8)));
     }
 
     #[test]
@@ -2813,19 +2835,14 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
-                // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
-            }
+            assert_eq!(budgeted_wait(false, true, budget, false), BudgetedWait::SkipQuadVariant);
+            // A lasting variant (a bake target) keeps the default wait.
+            assert_eq!(budgeted_wait(true, true, budget, false), BudgetedWait::DefaultPath);
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(
-            budgeted_wait(false, false, false, b, false),
-            BudgetedWait::Wait(Duration::from_millis(8))
-        );
+        assert_eq!(budgeted_wait(false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, b, false), BudgetedWait::Wait(Duration::from_millis(8)));
     }
 
     #[test]
