@@ -1741,12 +1741,22 @@ impl Store {
     }
 }
 
+/// The card's target from which more mip levels are kept: a card with
+/// 12 GiB or more (its target is some 10.6 GiB on a 12 GiB card).
+const LARGE_CARD_TARGET: u64 = 10 << 30;
+
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
-/// nothing is kept unless the limit asks for it).
+/// nothing is kept unless the limit asks for it). Below
+/// [`LARGE_CARD_TARGET`] a twenty-fourth of the target, 128 to 512 MiB; from
+/// it an eighth, up to 2 GiB: driving back into an area read the same mip
+/// levels from disk again, a hitch each, while a large card had the room to
+/// keep them (the store still gives them up when the card's memory runs
+/// short, [`Store::trim`]).
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
+        (None, Some(target)) if target >= LARGE_CARD_TARGET => (target / 8).clamp(512 << 20, 2 << 30),
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
@@ -1777,7 +1787,10 @@ mod kept_cap_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(Some(0), None), 128 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
+        assert_eq!(kept_limit(Some((10 << 30) - 1), None), ((10u64 << 30) - 1) / 24);
+        // A 12 GiB card (target ~10.6 GiB) keeps an eighth, up to 2 GiB.
+        assert_eq!(kept_limit(Some(10_880 << 20), None), 1360 << 20);
+        assert_eq!(kept_limit(Some(u64::MAX), None), 2 << 30);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
     }
